@@ -4,7 +4,7 @@ The classroom reporting API accepts practice reports from the MDRRMO Constituent
 
 ## Project links
 
-- [MDRRMO Constituents Website](https://mdrrmo-constituents-nfaq.hatchable.site/) submits practice reports to the API from its Hatchable backend.
+- The Sogod reporting form submits directly to the Render API. [MDRRMO Constituents Website](https://mdrrmo-constituents-nfaq.hatchable.site/emergency.html)
 - [MDRRMO Command Center](https://mdrrmo-command-tu6s.hatchable.site/) reads incidents through its server-side Hatchable connection.
 - [mdrrmo-api on Render](https://mdrrmo-api-xclq.onrender.com/) serves the API and connects to `mdrrmo-postgres`.
 
@@ -14,13 +14,15 @@ The classroom reporting API accepts practice reports from the MDRRMO Constituent
 |---|---|---|
 | GET | `/` | Sogod API welcome message |
 | GET | `/health.php` | Public database and PostGIS status |
-| POST | `/api/incidents/create.php` | Classroom submissions with `practice: true` |
+| POST | `/api/incidents/create.php` | Classroom submissions |
 | GET | `/api/incidents/list.php?limit=25&offset=0` | Bearer token |
-| GET | `/api/incidents/view.php?id=<uuid>` | Bearer token |
+| GET | `/api/incidents/view.php?id=<incident_id or uuid>` | Bearer token |
 
-The create request uses the Hatchable form's JSON fields `id`, `category`, `location`, `details`, `personsAffected`, `latitude`, `longitude`, `gpsAccuracyMeters`, `practice`, and optional `photo`. Use a UUIDv4 and fictional details. GPS accuracy may be null. The optional photo accepts JPEG, PNG, or WebP data URLs up to 2 MiB. Send the same UUID and payload to retry. A UUID with different data returns HTTP 409.
+Send `emergency_type`, `description`, `persons_affected`, `latitude`, and `longitude`. The form uses `multipart/form-data`, accepts an optional `gps_accuracy` in meters, and can attach a JPEG, PNG, WebP, or GIF in `photo` up to 5 MiB. Requests without a file can send the fields as JSON. Valid emergency types are Flood, Fire, Landslide, Road Accident, Medical Emergency, Storm/Typhoon, Earthquake, and Other.
 
-Use the token in the `Authorization: Bearer <INCIDENT_READ_TOKEN>` header for list and view. Keep the token server-side. View also returns the PostGIS location as GeoJSON and the optional photo as base64.
+The API returns the numeric `incident_id` after it saves the report. Supply a UUIDv4 in `request_id` and reuse it when retrying the same submission. A retry returns the original receipt. A changed payload with the same UUID returns HTTP 409. Earlier JSON clients can continue using their original field names, `practice: true`, and UUID references.
+
+Use the token in the `Authorization: Bearer <INCIDENT_READ_TOKEN>` header for list and view. Keep the token server-side. View returns the location as GeoJSON. An authorized request to the saved `photo_path` returns the uploaded image. Photos and retry receipts are stored in the same Render database.
 
 ## Setup
 
@@ -35,13 +37,22 @@ For local use, set `DATABASE_URL` to a PostgreSQL database with PostGIS availabl
 1. Open `mdrrmo-postgres` in Render and select **Connect → External**.
 2. Register a server in pgAdmin 4 named **Render MDRRMO PostgreSQL**. Enter the hostname, port, database name, username, and password from the External tab.
 3. Set **SSL mode** to **Require** in **Parameters**, then save the connection.
-4. Open the Query Tool for the connected database and run this check.
+4. Open **Render MDRRMO PostgreSQL → Databases → mdrrmo → Schemas → public → Tables → emergency_incidents**. Open the Query Tool on `mdrrmo` and run this check.
 
 ```sql
 SELECT current_database() AS database_name,
        current_user AS connected_user,
        postgis_version() AS postgis_version,
-       to_regclass('public.incidents') AS incident_table;
+       to_regclass('public.emergency_incidents') AS incident_table;
+```
+
+To find the report for a receipt, replace `1` with the incident reference number shown on the form.
+
+```sql
+SELECT incident_id, emergency_type, description, persons_affected, latitude, longitude,
+       gps_accuracy, photo_path, status, reported_at, updated_at, ST_AsEWKT(geom) AS geom
+FROM public.emergency_incidents
+WHERE incident_id = 1;
 ```
 
 The Render Free PostgreSQL plan is for the activity and expires after 30 days. See the [Render free plan documentation](https://render.com/docs/free#free-postgres).
