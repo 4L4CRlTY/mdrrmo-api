@@ -4,9 +4,8 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../../../src/database.php';
 
-const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
-const MAX_REQUEST_BYTES = 2_820_000;
-const CATEGORIES = ['flood', 'fire', 'landslide', 'earthquake', 'medical', 'other'];
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const MAX_REQUEST_BYTES = 7_100_000;
 
 function applyCreateCors(): void
 {
@@ -74,6 +73,7 @@ function incidentPhoto(mixed $photo): array
         'data:image/jpeg;base64' => 'image/jpeg',
         'data:image/png;base64' => 'image/png',
         'data:image/webp;base64' => 'image/webp',
+        'data:image/gif;base64' => 'image/gif',
     ];
     if (count($parts) !== 2 || !isset($formats[$parts[0]]) || strlen($parts[1]) % 4 !== 0) {
         fail(400, 'invalid_photo');
@@ -89,13 +89,66 @@ function incidentPhoto(mixed $photo): array
     return [$formats[$parts[0]], $parts[1]];
 }
 
-function incidentFromRequest(object $input): array
+function formNumber(mixed $value): ?float
+{
+    return is_numeric($value) ? (float) $value : null;
+}
+
+function formPhoto(): ?string
+{
+    $file = $_FILES['photo'] ?? null;
+    if ($file === null || ($file['error'] ?? null) === UPLOAD_ERR_NO_FILE) {
+        return null;
+    }
+    if (($file['error'] ?? null) !== UPLOAD_ERR_OK || !is_uploaded_file($file['tmp_name'])
+        || $file['size'] < 1 || $file['size'] > MAX_PHOTO_BYTES) {
+        fail(422, 'invalid_photo');
+    }
+    $mime = (new finfo(FILEINFO_MIME_TYPE))->file($file['tmp_name']);
+    if (!in_array($mime, ['image/jpeg', 'image/png', 'image/webp', 'image/gif'], true)) {
+        fail(422, 'invalid_photo');
+    }
+    return 'data:' . $mime . ';base64,' . base64_encode(file_get_contents($file['tmp_name']));
+}
+
+function newRequestId(): string
+{
+    $id = random_bytes(16);
+    $id[6] = chr((ord($id[6]) & 0x0f) | 0x40);
+    $id[8] = chr((ord($id[8]) & 0x3f) | 0x80);
+    return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($id), 4));
+}
+
+function guideRequest(array $fields, ?string $photo): object
+{
+    $accuracy = formNumber($fields['gps_accuracy'] ?? null);
+    if (isset($fields['gps_accuracy']) && $fields['gps_accuracy'] !== '' && $accuracy === null) {
+        fail(422, 'invalid_location');
+    }
+    if (($fields['photo_path'] ?? '') !== '') {
+        fail(422, 'invalid_photo');
+    }
+    return (object) [
+        'id' => $fields['request_id'] ?? newRequestId(),
+        'category' => array_search($fields['emergency_type'] ?? '', EMERGENCY_TYPES, true),
+        'details' => $fields['description'] ?? '',
+        'personsAffected' => is_bool($fields['persons_affected'] ?? null) ? null
+            : filter_var($fields['persons_affected'] ?? null, FILTER_VALIDATE_INT),
+        'location' => $fields['location'] ?? '',
+        'latitude' => formNumber($fields['latitude'] ?? null), 'longitude' => formNumber($fields['longitude'] ?? null),
+        'gpsAccuracyMeters' => $accuracy,
+        'photo' => $photo,
+    ];
+}
+
+function incidentFromRequest(object $input, bool $fromForm): array
 {
     $id = is_string($input->id ?? null) ? strtolower(trim($input->id)) : '';
     $category = is_string($input->category ?? null) ? trim($input->category) : '';
-    if (!validIncidentId($id) || !in_array($category, CATEGORIES, true)
-        || !validText($input->location ?? null, 3, 140) || !validText($input->details ?? null, 10, 1500)
-        || ($input->practice ?? false) !== true) {
+    if (!validIncidentId($id) || !isset(EMERGENCY_TYPES[$category])
+        || !validText($input->location ?? null, $fromForm ? 0 : 3, 140)
+        || !validText($input->details ?? null, $fromForm ? 1 : 10, $fromForm ? 5000 : 1500)
+        || (!$fromForm && ($input->practice ?? false) !== true)) {
         fail(400, 'invalid_report');
     }
 
@@ -126,7 +179,24 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
 }
 requireMethod('POST');
 
-$report = incidentFromRequest(readJsonRequest());
+if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > MAX_REQUEST_BYTES) {
+    fail(413, 'request_too_large');
+}
+$contentType = strtolower(trim(explode(';', $_SERVER['CONTENT_TYPE'] ?? '')[0]));
+$guideFields = in_array($contentType, ['multipart/form-data', 'application/x-www-form-urlencoded'], true);
+if ($guideFields) {
+    $input = guideRequest($_POST, formPhoto());
+} else {
+    $input = readJsonRequest();
+    if (property_exists($input, 'emergency_type')) {
+        $guideFields = true;
+        if (isset($input->photo) && !is_string($input->photo)) {
+            fail(422, 'invalid_photo');
+        }
+        $input = guideRequest((array) $input, $input->photo ?? null);
+    }
+}
+$report = incidentFromRequest($input, $guideFields);
 try {
     $saved = saveIncident(databaseConnection(), $report);
 } catch (Throwable $error) {
@@ -139,7 +209,11 @@ if ($saved['row'] === null) {
 }
 $row = $saved['row'];
 respond($saved['created'] ? 201 : 200, [
+    'success' => true,
     'accepted' => true,
+    'message' => 'Emergency report submitted successfully.',
+    'incident_id' => $row['incident_id'],
+    'reported_at' => $row['created_at'],
     'id' => $row['id'],
     'reference' => 'MDR-' . strtoupper($row['id']),
     'createdAt' => $row['created_at'],
