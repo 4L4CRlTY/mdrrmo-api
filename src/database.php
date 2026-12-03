@@ -40,7 +40,10 @@ function databaseStatus(PDO $db): array
     if (!$version) {
         throw new RuntimeException('Incident schema is missing.');
     }
-    return [...$version, 'table' => 'public.emergency_incidents'];
+    $columns = $db->query("SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'emergency_incidents' ORDER BY ordinal_position")->fetchAll(PDO::FETCH_COLUMN);
+    return [...$version, 'table' => 'public.emergency_incidents', 'columns' => $columns,
+        'geometry_type' => 'POINT', 'srid' => 4326];
 }
 
 function saveIncident(PDO $db, array $report): array
@@ -60,19 +63,53 @@ function saveIncident(PDO $db, array $report): array
             return ['row' => hash_equals($row['payload_hash'], $payloadHash) ? $row : null, 'created' => false];
         }
 
-        $insert = $db->prepare('INSERT INTO public.emergency_incidents
-            (emergency_type, description, persons_affected, latitude, longitude, gps_accuracy, photo_path, geom)
-            SELECT :type, :details, :persons, point.lat, point.lon, :accuracy, :path,
-                ST_SetSRID(ST_MakePoint(point.lon, point.lat), 4326)
-            FROM (SELECT CAST(:lat AS double precision) AS lat, CAST(:lon AS double precision) AS lon) point
-            RETURNING incident_id, reported_at AS created_at, ST_SRID(geom) AS srid');
-        $insert->execute([
-            'type' => EMERGENCY_TYPES[$report['category']], 'details' => $report['details'],
-            'persons' => $report['personsAffected'], 'lat' => $report['latitude'], 'lon' => $report['longitude'],
-            'accuracy' => $report['gpsAccuracyMeters'],
-            'path' => $report['photoMime'] === null ? null : '/api/incidents/view.php?id=' . $report['id'] . '&photo=1',
+        $sql = "
+            INSERT INTO public.emergency_incidents (
+                emergency_type,
+                latitude,
+                longitude,
+                gps_accuracy,
+                geom,
+                photo_path,
+                description,
+                persons_affected,
+                status,
+                reported_at,
+                updated_at
+            )
+            VALUES (
+                :emergency_type,
+                :latitude,
+                :longitude,
+                :gps_accuracy,
+                ST_SetSRID(
+                    ST_MakePoint(:geom_longitude, :geom_latitude),
+                    4326
+                ),
+                :photo_path,
+                :description,
+                :persons_affected,
+                'reported',
+                CURRENT_TIMESTAMP,
+                CURRENT_TIMESTAMP
+            )
+            RETURNING incident_id, reported_at AS created_at, ST_SRID(geom) AS srid
+        ";
+
+        $stmt = $db->prepare($sql);
+
+        $stmt->execute([
+            ':emergency_type' => EMERGENCY_TYPES[$report['category']],
+            ':latitude' => $report['latitude'],
+            ':longitude' => $report['longitude'],
+            ':gps_accuracy' => $report['gpsAccuracyMeters'],
+            ':geom_longitude' => $report['longitude'],
+            ':geom_latitude' => $report['latitude'],
+            ':photo_path' => $report['photoMime'] === null ? null : '/api/incidents/view.php?id=' . $report['id'] . '&photo=1',
+            ':description' => $report['details'],
+            ':persons_affected' => $report['personsAffected']
         ]);
-        $row = $insert->fetch();
+        $row = $stmt->fetch();
         $receipt = $db->prepare("INSERT INTO public.incident_receipts
             (request_id, incident_id, payload_hash, location_name, photo_mime, photo)
             VALUES (:id, :incident_id, :hash, :location, :mime, decode(:photo, 'base64'))");
@@ -91,34 +128,18 @@ function saveIncident(PDO $db, array $report): array
 // Retain aliases used by existing Command Center clients and saved UUID references.
 function incidentForClient(array $row): array
 {
+    $row['incident_id'] = (int) $row['incident_id'];
+    $row['persons_affected'] = (int) $row['persons_affected'];
+    foreach (['latitude', 'longitude', 'gps_accuracy'] as $field) {
+        if ($row[$field] !== null) {
+            $row[$field] = (float) $row[$field];
+        }
+    }
     $row['category'] = array_search($row['emergency_type'], EMERGENCY_TYPES, true) ?: 'other';
     $row['details'] = $row['description'];
     $row['gps_accuracy_meters'] = $row['gps_accuracy'];
     $row['created_at'] = $row['reported_at'];
     return $row;
-}
-
-function listIncidents(PDO $db, int $limit, int $offset, ?string $type = null, ?string $status = null): array
-{
-    $sql = 'SELECT ' . INCIDENT_FIELDS . INCIDENT_SOURCE . ' WHERE true';
-    $params = [];
-    if ($type !== null) {
-        $sql .= ' AND lower(e.emergency_type) = lower(:type)';
-        $params['type'] = $type;
-    }
-    if ($status !== null) {
-        $sql .= ' AND lower(e.status) = lower(:status)';
-        $params['status'] = $status;
-    }
-    $sql .= ' ORDER BY e.reported_at DESC, e.incident_id DESC LIMIT :limit OFFSET :offset';
-    $query = $db->prepare($sql);
-    foreach ($params as $key => $value) {
-        $query->bindValue($key, $value);
-    }
-    $query->bindValue(':limit', $limit, PDO::PARAM_INT);
-    $query->bindValue(':offset', $offset, PDO::PARAM_INT);
-    $query->execute();
-    return array_map('incidentForClient', $query->fetchAll());
 }
 
 function findIncident(PDO $db, string $id): array|false

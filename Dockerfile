@@ -1,22 +1,47 @@
-FROM php:8.3-apache-bookworm
+FROM php:8.3-apache
 
+# Install PostgreSQL development dependencies and PHP PDO driver
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libpq-dev \
-    && docker-php-ext-install pdo_pgsql \
-    && rm -rf /var/lib/apt/lists/*
+   && apt-get install -y --no-install-recommends libpq-dev \
+   && docker-php-ext-install pdo_pgsql \
+   && a2enmod rewrite \
+   && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /var/www/html
-COPY public/ public/
-COPY src/ src/
-COPY test-db.php ./
+# Apache document root
+ENV APACHE_DOCUMENT_ROOT=/var/www/html
 
-RUN sed -i 's|DocumentRoot /var/www/html|DocumentRoot /var/www/html/public|' /etc/apache2/sites-available/000-default.conf \
-    && printf '%s\n' 'ServerName localhost' \
-         'AliasMatch "^/health[.]php$" "/var/www/html/test-db.php"' \
-         '<Directory /var/www/html/public>' 'Options -Indexes' 'CGIPassAuth On' '</Directory>' \
-         > /etc/apache2/conf-available/mdrrmo.conf \
-    && a2enconf mdrrmo
+# Copy public API files into Apache's document root
+COPY public/ /var/www/html/
 
-ENV PORT=10000
+# Keep application/database code outside the public web directory
+COPY src/ /var/www/src/
+COPY test-db.php /var/www/test-db.php
+
+# Keep the existing Render health endpoint and authenticated Command Center reads.
+RUN printf '%s\n' 'ServerName localhost' \
+    'AliasMatch "^/health[.]php$" "/var/www/test-db.php"' \
+    '<Directory /var/www/html>' 'Options -Indexes' 'CGIPassAuth On' '</Directory>' \
+    > /etc/apache2/conf-available/mdrrmo.conf && a2enconf mdrrmo
+
+# Set ownership for the application files
+RUN chown -R www-data:www-data /var/www/html /var/www/src
+
+# Configure Apache to listen on Render's assigned port
+# Defaults to 10000 if PORT is not set
+RUN printf '%s\n' \
+   '#!/bin/sh' \
+   'set -eu' \
+   'PORT="${PORT:-10000}"' \
+   'attempt=0' \
+   'until php /var/www/test-db.php --initialize; do attempt=$((attempt+1)); [ "$attempt" -lt 10 ] || exit 1; sleep 3; done' \
+   'sed -ri "s/^Listen 80$/Listen ${PORT}/" /etc/apache2/ports.conf' \
+   'sed -ri "s/<VirtualHost \*:80>/<VirtualHost *:${PORT}>/" /etc/apache2/sites-available/000-default.conf' \
+   'exec apache2-foreground' \
+   > /usr/local/bin/render-entrypoint \
+   && chmod +x /usr/local/bin/render-entrypoint
+
+# Document the default container port
 EXPOSE 10000
-CMD ["sh", "-ec", "attempt=0; until php test-db.php --initialize; do attempt=$((attempt + 1)); if [ \"$attempt\" -ge 10 ]; then exit 1; fi; sleep 3; done; sed -i \"s/^Listen 80$/Listen ${PORT}/\" /etc/apache2/ports.conf; sed -i \"s/\\*:80>/*:${PORT}>/\" /etc/apache2/sites-available/000-default.conf; exec apache2-foreground"]
+
+# Start Apache using Render's port
+CMD ["/usr/local/bin/render-entrypoint"]
