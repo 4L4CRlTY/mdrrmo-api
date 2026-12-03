@@ -7,7 +7,7 @@ require_once __DIR__ . '/src/database.php';
 if (PHP_SAPI !== 'cli') {
     requireMethod('GET');
     try {
-        $versions = databaseStatus(databaseConnection());
+        $versions = databaseStatus(getDatabaseConnection());
     } catch (Throwable) {
         fail(503, 'database_unavailable');
     }
@@ -15,7 +15,7 @@ if (PHP_SAPI !== 'cli') {
 }
 
 try {
-    $db = databaseConnection();
+    $db = getDatabaseConnection();
     if (in_array('--initialize', $argv, true)) {
         initializeDatabase($db);
     }
