@@ -4,35 +4,26 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/db_connection.php';
 
-const INCIDENT_FIELDS = "id, category, location_name AS location, details, persons_affected,
-    ST_Y(position) AS latitude, ST_X(position) AS longitude, ST_SRID(position) AS srid,
-    gps_accuracy_meters, photo_mime, created_at";
+const EMERGENCY_TYPES = [
+    'flood' => 'Flood', 'fire' => 'Fire', 'landslide' => 'Landslide', 'road_accident' => 'Road Accident',
+    'medical' => 'Medical Emergency', 'storm' => 'Storm/Typhoon', 'earthquake' => 'Earthquake', 'other' => 'Other',
+];
+
+const INCIDENT_FIELDS = "e.incident_id, e.emergency_type, e.description, e.persons_affected, e.latitude,
+    e.longitude, e.gps_accuracy, e.photo_path, e.status, e.reported_at, e.updated_at, ST_SRID(e.geom) AS srid,
+    COALESCE(r.request_id::text, e.incident_id::text) AS id, r.location_name AS location, r.photo_mime";
+
+const INCIDENT_SOURCE = ' FROM public.emergency_incidents e LEFT JOIN public.incident_receipts r USING (incident_id) ';
 
 function initializeDatabase(PDO $db): void
 {
     $db->beginTransaction();
     try {
-        $db->query("SELECT pg_advisory_xact_lock(681922317)");
-        $db->exec('CREATE EXTENSION IF NOT EXISTS postgis');
-        $db->exec("CREATE TABLE IF NOT EXISTS incidents (
-            id UUID PRIMARY KEY,
-            category TEXT NOT NULL CHECK (category IN ('flood', 'fire', 'landslide', 'earthquake', 'medical', 'other')),
-            location_name TEXT NOT NULL,
-            details TEXT NOT NULL,
-            persons_affected INTEGER NOT NULL CHECK (persons_affected >= 0),
-            position GEOMETRY(Point, 4326) NOT NULL CHECK (
-                ST_X(position) BETWEEN -180 AND 180 AND ST_Y(position) BETWEEN -90 AND 90
-            ),
-            gps_accuracy_meters DOUBLE PRECISION CHECK (gps_accuracy_meters >= 0 AND gps_accuracy_meters < 'Infinity'),
-            photo_mime TEXT,
-            photo BYTEA,
-            payload_hash TEXT NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-            CHECK ((photo_mime IS NULL) = (photo IS NULL)),
-            CHECK (octet_length(photo) <= 2097152)
-        )");
-        $db->exec('CREATE INDEX IF NOT EXISTS incidents_position_gix ON incidents USING GIST (position)');
-        $db->exec('CREATE INDEX IF NOT EXISTS incidents_created_idx ON incidents (created_at DESC, id DESC)');
+        $db->query('SELECT pg_advisory_xact_lock(681922317)');
+        $db->exec(file_get_contents(__DIR__ . '/schema.sql'));
+        if ($db->query("SELECT to_regclass('public.incidents')")->fetchColumn()) {
+            $db->exec(file_get_contents(__DIR__ . '/migrate-legacy.sql'));
+        }
         $db->commit();
     } catch (Throwable $error) {
         $db->rollBack();
@@ -42,67 +33,106 @@ function initializeDatabase(PDO $db): void
 
 function databaseStatus(PDO $db): array
 {
-    $version = $db->query("SELECT current_setting('server_version') AS postgres, postgis_lib_version() AS postgis,
-        to_regclass('public.incidents') IS NOT NULL AS incidents_ready")->fetch();
-    if (!($version['incidents_ready'] ?? false)) {
+    $version = $db->query("SELECT current_setting('server_version') AS postgresql, postgis_lib_version() AS postgis
+        FROM public.geometry_columns WHERE f_table_schema = 'public' AND f_table_name = 'emergency_incidents'
+        AND f_geometry_column = 'geom' AND type = 'POINT' AND srid = 4326
+        AND to_regclass('public.incident_receipts') IS NOT NULL")->fetch();
+    if (!$version) {
         throw new RuntimeException('Incident schema is missing.');
     }
-    return ['postgresql' => $version['postgres'], 'postgis' => $version['postgis']];
+    return [...$version, 'table' => 'public.emergency_incidents'];
 }
 
 function saveIncident(PDO $db, array $report): array
 {
     $payloadHash = hash('sha256', json_encode($report, JSON_THROW_ON_ERROR));
-    $insert = $db->prepare("INSERT INTO incidents (
-        id, category, location_name, details, persons_affected, position, gps_accuracy_meters, photo_mime, photo, payload_hash
-    ) VALUES (
-        :id, :category, :location, :details, :persons,
-        ST_SetSRID(ST_MakePoint(CAST(:longitude AS double precision), CAST(:latitude AS double precision)), 4326),
-        :accuracy, :mime, decode(:photo, 'base64'), :hash
-    ) ON CONFLICT (id) DO NOTHING
-    RETURNING id, created_at, ST_SRID(position) AS srid");
-    $insert->execute([
-        'id' => $report['id'], 'category' => $report['category'], 'location' => $report['location'],
-        'details' => $report['details'], 'persons' => $report['personsAffected'], 'longitude' => $report['longitude'],
-        'latitude' => $report['latitude'], 'accuracy' => $report['gpsAccuracyMeters'],
-        'mime' => $report['photoMime'], 'photo' => $report['photoBase64'], 'hash' => $payloadHash,
-    ]);
+    $db->beginTransaction();
+    try {
+        $lock = $db->prepare('SELECT pg_advisory_xact_lock(hashtextextended(CAST(:id AS text), 0))');
+        $lock->execute(['id' => $report['id']]);
+        $existing = $db->prepare('SELECT r.request_id AS id, r.incident_id, r.payload_hash, e.reported_at AS created_at,
+            ST_SRID(e.geom) AS srid FROM public.incident_receipts r JOIN public.emergency_incidents e USING (incident_id)
+            WHERE r.request_id = :id');
+        $existing->execute(['id' => $report['id']]);
+        $row = $existing->fetch();
+        if ($row !== false) {
+            $db->commit();
+            return ['row' => hash_equals($row['payload_hash'], $payloadHash) ? $row : null, 'created' => false];
+        }
 
-    $row = $insert->fetch();
-    if ($row !== false) {
-        return ['row' => $row, 'created' => true];
+        $insert = $db->prepare('INSERT INTO public.emergency_incidents
+            (emergency_type, description, persons_affected, latitude, longitude, gps_accuracy, photo_path, geom)
+            SELECT :type, :details, :persons, point.lat, point.lon, :accuracy, :path,
+                ST_SetSRID(ST_MakePoint(point.lon, point.lat), 4326)
+            FROM (SELECT CAST(:lat AS double precision) AS lat, CAST(:lon AS double precision) AS lon) point
+            RETURNING incident_id, reported_at AS created_at, ST_SRID(geom) AS srid');
+        $insert->execute([
+            'type' => EMERGENCY_TYPES[$report['category']], 'details' => $report['details'],
+            'persons' => $report['personsAffected'], 'lat' => $report['latitude'], 'lon' => $report['longitude'],
+            'accuracy' => $report['gpsAccuracyMeters'],
+            'path' => $report['photoMime'] === null ? null : '/api/incidents/view.php?id=' . $report['id'] . '&photo=1',
+        ]);
+        $row = $insert->fetch();
+        $receipt = $db->prepare("INSERT INTO public.incident_receipts
+            (request_id, incident_id, payload_hash, location_name, photo_mime, photo)
+            VALUES (:id, :incident_id, :hash, :location, :mime, decode(:photo, 'base64'))");
+        $receipt->execute([
+            'id' => $report['id'], 'incident_id' => $row['incident_id'], 'hash' => $payloadHash,
+            'location' => $report['location'], 'mime' => $report['photoMime'], 'photo' => $report['photoBase64'],
+        ]);
+        $db->commit();
+        return ['row' => ['id' => $report['id'], ...$row], 'created' => true];
+    } catch (Throwable $error) {
+        $db->rollBack();
+        throw $error;
     }
-
-    $existing = $db->prepare('SELECT id, created_at, ST_SRID(position) AS srid, payload_hash FROM incidents WHERE id = :id');
-    $existing->execute(['id' => $report['id']]);
-    $row = $existing->fetch();
-    if ($row === false || !hash_equals($row['payload_hash'], $payloadHash)) {
-        return ['row' => null, 'created' => false];
-    }
-    return ['row' => $row, 'created' => false];
 }
 
-function listIncidents(PDO $db, int $limit, int $offset): array
+// Retain aliases used by existing Command Center clients and saved UUID references.
+function incidentForClient(array $row): array
 {
-    $sql = "SELECT " . INCIDENT_FIELDS . " FROM incidents ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset";
+    $row['category'] = array_search($row['emergency_type'], EMERGENCY_TYPES, true) ?: 'other';
+    $row['details'] = $row['description'];
+    $row['gps_accuracy_meters'] = $row['gps_accuracy'];
+    $row['created_at'] = $row['reported_at'];
+    return $row;
+}
+
+function listIncidents(PDO $db, int $limit, int $offset, ?string $type = null, ?string $status = null): array
+{
+    $sql = 'SELECT ' . INCIDENT_FIELDS . INCIDENT_SOURCE . ' WHERE true';
+    $params = [];
+    if ($type !== null) {
+        $sql .= ' AND lower(e.emergency_type) = lower(:type)';
+        $params['type'] = $type;
+    }
+    if ($status !== null) {
+        $sql .= ' AND lower(e.status) = lower(:status)';
+        $params['status'] = $status;
+    }
+    $sql .= ' ORDER BY e.reported_at DESC, e.incident_id DESC LIMIT :limit OFFSET :offset';
     $query = $db->prepare($sql);
+    foreach ($params as $key => $value) {
+        $query->bindValue($key, $value);
+    }
     $query->bindValue(':limit', $limit, PDO::PARAM_INT);
     $query->bindValue(':offset', $offset, PDO::PARAM_INT);
     $query->execute();
-    return $query->fetchAll();
+    return array_map('incidentForClient', $query->fetchAll());
 }
 
 function findIncident(PDO $db, string $id): array|false
 {
-    $query = $db->prepare("SELECT " . INCIDENT_FIELDS . ", ST_AsGeoJSON(position)::json AS geometry,
-        replace(encode(photo, 'base64'), chr(10), '') AS photo_base64
-        FROM incidents WHERE id = :id");
+    $filter = validIncidentId($id) ? 'r.request_id = :id' : 'e.incident_id = :id';
+    $query = $db->prepare("SELECT " . INCIDENT_FIELDS . ", ST_AsGeoJSON(e.geom)::json AS geometry,
+        replace(encode(r.photo, 'base64'), chr(10), '') AS photo_base64" . INCIDENT_SOURCE . ' WHERE ' . $filter);
     $query->execute(['id' => $id]);
-    $report = $query->fetch();
-    if ($report !== false) {
-        $report['geometry'] = json_decode($report['geometry'], true, flags: JSON_THROW_ON_ERROR);
+    $row = $query->fetch();
+    if ($row === false) {
+        return false;
     }
-    return $report;
+    $row['geometry'] = json_decode($row['geometry'], true, flags: JSON_THROW_ON_ERROR);
+    return incidentForClient($row);
 }
 
 function respond(int $status, array $body): never
@@ -117,7 +147,7 @@ function respond(int $status, array $body): never
 
 function fail(int $status, string $code): never
 {
-    respond($status, ['error' => $code]);
+    respond($status, ['success' => false, 'error' => $code]);
 }
 
 function requireMethod(string $method): void
