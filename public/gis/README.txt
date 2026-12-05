@@ -7,12 +7,14 @@ to verify the geometry, names and PSGC codes. The area_ha values are computed
 from the polygons in UTM 51N and are approximate.
 
 Boundary source: NAMRIA and PSA through the UN OCHA Philippines Common
-Operational Dataset, distributed through Philippines JSON Maps. This
-derivative exports Sogod only and retains barangay names and PSGC codes.
+Operational Dataset, distributed through Philippines PSGC Shapefiles.
+This derivative filters the detailed boundary dataset to Sogod and retains
+barangay names and PSGC codes.
 
 https://data.humdata.org/dataset/cod-ab-phl
-https://github.com/faeldon/philippines-json-maps#sources-and-license
+https://github.com/faeldon/philippines-psgc-shapefiles#sources
 https://creativecommons.org/licenses/by/3.0/igo/
 
-The online basemap is credited to OpenStreetMap contributors.
+The QGIS project contains the barangay boundary layer. The live Command
+Center draws it over a basemap credited to OpenStreetMap contributors.
 https://www.openstreetmap.org/copyright
