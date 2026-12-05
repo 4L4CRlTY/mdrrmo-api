@@ -1,0 +1,1 @@
+{"type":"FeatureCollection","name":"sogod_fire","source":"© OpenStreetMap contributors","license":"https://www.openstreetmap.org/copyright","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[124.9818246,10.3849234]},"properties":{"name":"Sogod Fire Station","type":"Fire station","note":"","osm_id":"way/998319896"}}]}
